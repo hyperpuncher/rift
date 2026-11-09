@@ -23,7 +23,7 @@ use wayrs_protocols::wlr_data_control_unstable_v1::{
 
 use crate::api::{Event, HistoryAction, Request, Response};
 use crate::config::{API_TIMEOUT, Config};
-use crate::model::{HistoryEntry, HistoryItem};
+use crate::model::{HistoryEntry, HistoryItem, StoredFormat};
 use crate::storage::{IncomingFormat, IncomingItem, Limits, Store};
 
 #[derive(Debug)]
@@ -606,6 +606,14 @@ async fn read_payload(
     })
 }
 
+fn replay_formats(formats: &[StoredFormat]) -> impl Iterator<Item = &StoredFormat> + Clone {
+    // This marker identifies the original SDL source, not the copied content.
+    // Replaying it makes SDL discard rift's offer as its own returned data.
+    formats
+        .iter()
+        .filter(|format| format.mime != "application/x-sdl3-source-id")
+}
+
 fn own_selection(
     connection: &mut Connection<State>,
     state: &mut State,
@@ -615,9 +623,9 @@ fn own_selection(
 ) -> Result<(), WaylandError> {
     let manifest = store.manifest(item_id)?;
     let item_directory = store.root().join("items").join(item_id);
-    let payloads = manifest
-        .formats
-        .iter()
+    let formats = replay_formats(&manifest.formats);
+    let payloads = formats
+        .clone()
         .map(|format| {
             Ok((
                 format.mime.clone(),
@@ -630,7 +638,7 @@ fn own_selection(
         .create_data_source_with_cb(connection, move |context| {
             source_event(seat_name, context);
         });
-    for format in &manifest.formats {
+    for format in formats {
         source.offer(connection, CString::new(format.mime.as_str())?);
     }
 
@@ -899,10 +907,42 @@ mod tests {
 
     use tokio::io::AsyncReadExt;
 
-    use super::{HistoryCache, send_payload};
+    use super::{HistoryCache, replay_formats, send_payload};
     use crate::config::Config;
-    use crate::model::{HistoryEntry, HistoryItem};
+    use crate::model::{HistoryEntry, HistoryItem, StoredFormat};
     use crate::storage::Limits;
+
+    #[test]
+    fn replay_keeps_file_formats_without_the_original_sdl_identity() {
+        let formats = [
+            "text/uri-list",
+            "x-special/gnome-copied-files",
+            "application/x-sdl3-source-id",
+            "application/x-kde-cutselection",
+            "text/plain;charset=utf-8",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, mime)| StoredFormat {
+            mime: mime.into(),
+            payload: format!("payload-{index}"),
+            size: 1,
+            hash: String::new(),
+        })
+        .collect::<Vec<_>>();
+
+        assert_eq!(
+            replay_formats(&formats)
+                .map(|format| format.mime.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "text/uri-list",
+                "x-special/gnome-copied-files",
+                "application/x-kde-cutselection",
+                "text/plain;charset=utf-8",
+            ]
+        );
+    }
 
     fn history_item(id: &str, stored_bytes: u64) -> HistoryItem {
         HistoryItem {
