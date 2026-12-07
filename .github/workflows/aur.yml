@@ -53,9 +53,9 @@ jobs:
           useradd --create-home builder
           mkdir -p build/aur/rift-clipboard-bin build/aur/rift-clipboard-git
           sed \
-            -e "s/{{VERSION}}/$version/g" \
-            -e "s/{{SHA_X64}}/$sha_x64/g" \
-            -e "s/{{SHA_ARM64}}/$sha_arm64/g" \
+            -e "s/@VERSION@/$version/g" \
+            -e "s/@SHA256_X86_64@/$sha_x64/g" \
+            -e "s/@SHA256_AARCH64@/$sha_arm64/g" \
             packaging/aur/rift-clipboard-bin/PKGBUILD.in > build/aur/rift-clipboard-bin/PKGBUILD
           cp packaging/aur/rift-clipboard-git/PKGBUILD build/aur/rift-clipboard-git/PKGBUILD
           for pkg in rift-clipboard-bin rift-clipboard-git; do

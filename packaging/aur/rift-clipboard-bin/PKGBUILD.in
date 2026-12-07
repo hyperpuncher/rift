@@ -1,7 +1,7 @@
 # Maintainer: hyperpuncher
 
 pkgname=rift-clipboard-bin
-pkgver={{VERSION}}
+pkgver=@VERSION@
 pkgrel=1
 pkgdesc='Lightweight multi-format clipboard manager for Wayland'
 arch=('x86_64' 'aarch64')
@@ -14,8 +14,8 @@ conflicts=('rift-clipboard' 'rift')
 options=('!strip' '!debug')
 source_x86_64=("$pkgname-$pkgver-linux-x64.tar.gz::$url/releases/download/v$pkgver/rift-linux-x64.tar.gz")
 source_aarch64=("$pkgname-$pkgver-linux-arm64.tar.gz::$url/releases/download/v$pkgver/rift-linux-arm64.tar.gz")
-sha256sums_x86_64=('{{SHA_X64}}')
-sha256sums_aarch64=('{{SHA_ARM64}}')
+sha256sums_x86_64=('@SHA256_X86_64@')
+sha256sums_aarch64=('@SHA256_AARCH64@')
 
 package() {
 	install -Dm755 rift "$pkgdir/usr/bin/rift"
