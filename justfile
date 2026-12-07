@@ -48,5 +48,5 @@ bundle: (build "release")
 	tar -czf "build/release/rift-linux-{{arch}}.tar.gz" -C "$stage" rift rift.service README.md LICENSE
 
 check-packaging:
-	command -v actionlint >/dev/null && actionlint || true
-	command -v systemd-analyze >/dev/null && systemd-analyze verify packaging/systemd/rift.service 2>/dev/null || true
+	if command -v actionlint >/dev/null; then actionlint; fi
+	if command -v systemd-analyze >/dev/null; then systemd-analyze verify packaging/systemd/rift.service 2>/dev/null || true; fi

@@ -38,7 +38,7 @@ rift does not replace `wl-clipboard`, which provides the general-purpose `wl-cop
 ### arch linux
 
 ```sh
-paru -S rift-clipboard-bin
+paru -S rift-clipboard-bin # or rift-clipboard-git
 systemctl --user enable --now rift.service
 ```
 

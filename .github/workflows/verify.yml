@@ -2,17 +2,27 @@ name: Verify
 
 on:
   push:
+    branches: [main]
   pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: laytan/setup-odin@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          release: latest
+          release: dev-2026-12
       - name: Check
         run: |
           odin check src -vet -vet-cast -vet-style -vet-semicolon -vet-tabs
@@ -23,3 +33,50 @@ jobs:
           odin test src -out:build/rift-test -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
       - name: Build release
         run: odin build src -out:build/rift -o:speed -source-code-locations:filename -no-rpath -extra-linker-flags:"-s"
+
+  aur-check:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install tools
+        run: pacman -Syu --noconfirm --needed clang git namcap
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: laytan/setup-odin@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          release: dev-2026-12
+      - name: Install Odin for non-root builder
+        run: |
+          root=$(odin root)
+          mv "${root%/}" /opt/odin
+          chmod -R a+rX /opt/odin
+          ln -s /opt/odin/odin /usr/local/bin/odin
+      - name: Validate AUR recipes and build rift-clipboard-git
+        run: |
+          useradd --create-home builder
+          mkdir -p build/aur-check/bin build/aur-check/git
+          sed \
+            -e "s/{{VERSION}}/0.3.0/g" \
+            -e "s/{{SHA_X64}}/$(printf '0%.0s' {1..64})/g" \
+            -e "s/{{SHA_ARM64}}/$(printf '0%.0s' {1..64})/g" \
+            packaging/aur/rift-clipboard-bin/PKGBUILD.in > build/aur-check/bin/PKGBUILD
+          cp packaging/aur/rift-clipboard-git/PKGBUILD build/aur-check/git/PKGBUILD
+          cp packaging/aur/rift.install build/aur-check/bin/rift.install
+          cp packaging/aur/rift.install build/aur-check/git/rift.install
+          sed -i "s|git+\$url.git#branch=main|git+file://$GITHUB_WORKSPACE#commit=$(git rev-parse HEAD)|" build/aur-check/git/PKGBUILD
+          chown -R builder:builder build/aur-check "$GITHUB_WORKSPACE"
+          runuser -u builder -- makepkg --dir build/aur-check/bin --printsrcinfo > /dev/null
+          runuser -u builder -- makepkg --dir build/aur-check/git --printsrcinfo > /dev/null
+          makepkg_flags=(--noconfirm)
+          if ! pacman -T 'odin>=dev_2026_12' >/dev/null 2>&1; then
+            makepkg_flags+=(--nodeps)
+          fi
+          runuser -u builder -- makepkg --dir build/aur-check/git "${makepkg_flags[@]}"
+          namcap build/aur-check/git/rift-clipboard-git-*.pkg.tar.*

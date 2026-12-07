@@ -1,0 +1,113 @@
+name: Publish AUR packages
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+    secrets:
+      AUR_KEY:
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to publish
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aur-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - name: Install tools
+        run: pacman -Syu --noconfirm --needed git github-cli openssh
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Prepare AUR recipes
+        run: |
+          digests=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" \
+            --jq '.assets | INDEX(.name) | [."rift-linux-x64.tar.gz".digest, ."rift-linux-arm64.tar.gz".digest] | map(ltrimstr("sha256:")) | @tsv')
+          read -r sha_x64 sha_arm64 <<< "$digests"
+          [[ $sha_x64 =~ ^[[:xdigit:]]{64}$ && $sha_arm64 =~ ^[[:xdigit:]]{64}$ ]] || {
+            echo "missing or invalid release asset digests" >&2
+            exit 1
+          }
+          version="${RELEASE_TAG#v}"
+          useradd --create-home builder
+          mkdir -p build/aur/rift-clipboard-bin build/aur/rift-clipboard-git
+          sed \
+            -e "s/{{VERSION}}/$version/g" \
+            -e "s/{{SHA_X64}}/$sha_x64/g" \
+            -e "s/{{SHA_ARM64}}/$sha_arm64/g" \
+            packaging/aur/rift-clipboard-bin/PKGBUILD.in > build/aur/rift-clipboard-bin/PKGBUILD
+          cp packaging/aur/rift-clipboard-git/PKGBUILD build/aur/rift-clipboard-git/PKGBUILD
+          for pkg in rift-clipboard-bin rift-clipboard-git; do
+            cp packaging/aur/rift.install "build/aur/$pkg/rift.install"
+          done
+          chown -R builder:builder build/aur
+          for pkg in rift-clipboard-bin rift-clipboard-git; do
+            runuser -u builder -- makepkg --dir "build/aur/$pkg" --printsrcinfo > "build/aur/$pkg/.SRCINFO"
+          done
+      - name: Publish AUR packages
+        env:
+          AUR_KEY: ${{ secrets.AUR_KEY }}
+        run: |
+          umask 077
+          test -n "$AUR_KEY"
+          printf '%s\n' "$AUR_KEY" > "$RUNNER_TEMP/aur_key"
+          trap 'shred -u "$RUNNER_TEMP/aur_key"' EXIT
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/aur_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$GITHUB_WORKSPACE/.github/aur_known_hosts"
+          for pkg in rift-clipboard-bin rift-clipboard-git; do
+            src="build/aur/$pkg"
+            repo="$RUNNER_TEMP/$pkg"
+            git -c init.defaultBranch=master clone --depth=1 --single-branch --no-tags "ssh://aur@aur.archlinux.org/$pkg.git" "$repo"
+            version=$(awk '$1 == "pkgver" { print $3 }' "$src/.SRCINFO")
+            if [[ -f "$repo/.SRCINFO" ]]; then
+              current=$(awk '$1 == "pkgver" { print $3 }' "$repo/.SRCINFO")
+              revision=$(awk '$1 == "pkgrel" { print $3 }' "$repo/.SRCINFO")
+              if [[ "$pkg" == "rift-clipboard-git" ]]; then
+                version=$current
+                sed -i "s/^pkgver=.*/pkgver=$version/" "$src/PKGBUILD"
+              fi
+              if (( $(vercmp "$version" "$current") < 0 )); then
+                echo "refusing to downgrade $pkg from $current to $version" >&2
+                exit 1
+              fi
+              if [[ "$version" == "$current" ]]; then
+                sed -i "s/^pkgrel=.*/pkgrel=$revision/" "$src/PKGBUILD"
+                if ! cmp -s "$src/PKGBUILD" "$repo/PKGBUILD" || ! cmp -s "$src/rift.install" "$repo/rift.install"; then
+                  sed -i "s/^pkgrel=.*/pkgrel=$((revision + 1))/" "$src/PKGBUILD"
+                fi
+                chown -R builder:builder "$src"
+                runuser -u builder -- makepkg --dir "$src" --printsrcinfo > "$src/.SRCINFO"
+              fi
+            fi
+            cp "$src/PKGBUILD" "$src/.SRCINFO" "$src/rift.install" "$repo/"
+            git -C "$repo" add PKGBUILD .SRCINFO rift.install
+            if git -C "$repo" diff --cached --quiet; then
+              echo "$pkg is current"
+              continue
+            fi
+            git -C "$repo" diff --cached --check
+            git -C "$repo" config user.name "hyperpuncher"
+            git -C "$repo" config user.email "39203616+hyperpuncher@users.noreply.github.com"
+            git -C "$repo" commit -m "upgpkg: $pkg ${RELEASE_TAG#v}"
+            git -C "$repo" push origin HEAD:master
+          done

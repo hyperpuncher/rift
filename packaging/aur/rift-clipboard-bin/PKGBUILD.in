@@ -9,8 +9,9 @@ url='https://github.com/hyperpuncher/rift'
 license=('MIT')
 depends=('glibc')
 install=rift.install
-provides=('rift')
-conflicts=('rift' 'rift-bin')
+provides=("rift-clipboard=$pkgver" "rift=$pkgver")
+conflicts=('rift-clipboard' 'rift')
+options=('!strip' '!debug')
 source_x86_64=("$pkgname-$pkgver-linux-x64.tar.gz::$url/releases/download/v$pkgver/rift-linux-x64.tar.gz")
 source_aarch64=("$pkgname-$pkgver-linux-arm64.tar.gz::$url/releases/download/v$pkgver/rift-linux-arm64.tar.gz")
 sha256sums_x86_64=('{{SHA_X64}}')

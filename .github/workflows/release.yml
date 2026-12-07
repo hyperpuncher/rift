@@ -1,20 +1,30 @@
 name: Release
 
 on:
-  workflow_dispatch:
   push:
     tags:
-      - "v*"
+      - "v[0-9]*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   check:
+    name: Check and test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: laytan/setup-odin@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          release: latest
+          release: dev-2026-12
       - name: Check
         run: |
           odin check src -vet -vet-cast -vet-style -vet-semicolon -vet-tabs
@@ -39,10 +49,12 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: laytan/setup-odin@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          release: latest
+          release: dev-2026-12
       - name: Build
         run: |
           version="${GITHUB_REF_NAME#v}"
@@ -70,6 +82,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           path: dist
@@ -77,11 +90,6 @@ jobs:
         run: |
           find dist -mindepth 2 -type f -exec mv {} dist/ \;
           find dist -mindepth 1 -type d -empty -delete
-      - name: Compute checksums
-        id: sha
-        run: |
-          echo "x64=$(sha256sum dist/rift-linux-x64.tar.gz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-          echo "arm64=$(sha256sum dist/rift-linux-arm64.tar.gz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Generate release notes
         run: |
           previous_tag=$(git describe --tags --match "v[0-9]*" --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)
@@ -103,40 +111,13 @@ jobs:
         with:
           files: dist/*
           body_path: /tmp/release-notes.md
-      - name: Generate AUR package
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          sed \
-            -e "s/{{VERSION}}/$version/g" \
-            -e "s/{{SHA_X64}}/${{ steps.sha.outputs.x64 }}/g" \
-            -e "s/{{SHA_ARM64}}/${{ steps.sha.outputs.arm64 }}/g" \
-            packaging/aur/PKGBUILD.in > /tmp/PKGBUILD
-          docker run --rm --interactive \
-            --volume "$PWD/packaging/aur/rift.install:/tmp/rift.install:ro" \
-            archlinux:base-devel bash -c '
-            useradd --create-home builder
-            cat > /home/builder/PKGBUILD
-            cp /tmp/rift.install /home/builder/rift.install
-            chown builder:builder /home/builder/PKGBUILD /home/builder/rift.install
-            cd /home/builder
-            runuser --user builder -- makepkg --printsrcinfo
-          ' < /tmp/PKGBUILD > /tmp/.SRCINFO
-      - name: Push AUR package
-        env:
-          AUR_KEY: ${{ secrets.AUR_KEY }}
-        run: |
-          mkdir -p ~/.ssh
-          echo "$AUR_KEY" > ~/.ssh/aur_key
-          chmod 600 ~/.ssh/aur_key
-          ssh-keyscan -t ed25519,rsa aur.archlinux.org >> ~/.ssh/known_hosts
-          export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur_key"
-          git clone ssh://aur@aur.archlinux.org/rift-clipboard-bin.git /tmp/aur-repo
-          cp /tmp/PKGBUILD /tmp/aur-repo/PKGBUILD
-          cp /tmp/.SRCINFO /tmp/aur-repo/.SRCINFO
-          cp packaging/aur/rift.install /tmp/aur-repo/rift.install
-          cd /tmp/aur-repo
-          git config user.name "hyperpuncher"
-          git config user.email "39203616+hyperpuncher@users.noreply.github.com"
-          git add PKGBUILD .SRCINFO rift.install
-          git diff --staged --quiet || git commit -m "upgpkg: rift-clipboard-bin ${GITHUB_REF_NAME#v}"
-          git push
+
+  aur:
+    name: Publish AUR
+    if: github.event_name == 'push'
+    needs: publish
+    uses: ./.github/workflows/aur.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets:
+      AUR_KEY: ${{ secrets.AUR_KEY }}
