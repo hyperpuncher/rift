@@ -45,26 +45,10 @@ jobs:
           digests=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" \
             --jq '.assets | INDEX(.name) | [."rift-linux-x64.tar.gz".digest, ."rift-linux-arm64.tar.gz".digest] | map(ltrimstr("sha256:")) | @tsv')
           read -r sha_x64 sha_arm64 <<< "$digests"
-          [[ $sha_x64 =~ ^[[:xdigit:]]{64}$ && $sha_arm64 =~ ^[[:xdigit:]]{64}$ ]] || {
-            echo "missing or invalid release asset digests" >&2
-            exit 1
-          }
-          version="${RELEASE_TAG#v}"
           useradd --create-home builder
-          mkdir -p build/aur/rift-clipboard-bin build/aur/rift-clipboard-git
-          sed \
-            -e "s/@VERSION@/$version/g" \
-            -e "s/@SHA256_X86_64@/$sha_x64/g" \
-            -e "s/@SHA256_AARCH64@/$sha_arm64/g" \
-            packaging/aur/rift-clipboard-bin/PKGBUILD.in > build/aur/rift-clipboard-bin/PKGBUILD
-          cp packaging/aur/rift-clipboard-git/PKGBUILD build/aur/rift-clipboard-git/PKGBUILD
-          for pkg in rift-clipboard-bin rift-clipboard-git; do
-            cp packaging/aur/rift.install "build/aur/$pkg/rift.install"
-          done
+          mkdir -p build/aur
           chown -R builder:builder build/aur
-          for pkg in rift-clipboard-bin rift-clipboard-git; do
-            runuser -u builder -- makepkg --dir "build/aur/$pkg" --printsrcinfo > "build/aur/$pkg/.SRCINFO"
-          done
+          runuser -u builder -- bash scripts/prepare-aur.sh "${RELEASE_TAG#v}" "$sha_x64" "$sha_arm64" build/aur
       - name: Publish AUR packages
         env:
           AUR_KEY: ${{ secrets.AUR_KEY }}
