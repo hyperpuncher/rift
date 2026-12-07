@@ -16,7 +16,7 @@ HASH_SIZE :: sha2.DIGEST_SIZE_256
 TEXT_PREVIEW_MAX_BYTES :: 4096
 
 INDEX_MAGIC :: [4]u8{'R', 'I', 'F', 'T'}
-INDEX_BIN_VERSION :: u32(3)
+INDEX_BIN_VERSION :: u32(4)
 INDEX_HEADER_SIZE :: 24
 
 Index_Header :: struct {
@@ -280,10 +280,11 @@ store_save_into_index :: proc(
 	incoming: Incoming_Item,
 ) -> (
 	saved: ^History_Item,
+	evicted: []string,
 	err: Err,
 ) {
 	if len(incoming.formats) == 0 {
-		return nil, errs("clipboard item has no formats")
+		return nil, nil, errs("clipboard item has no formats")
 	}
 
 	Unique_Payload :: struct {
@@ -293,6 +294,19 @@ store_save_into_index :: proc(
 	Payload_Key :: struct {
 		hash: [HASH_SIZE]u8,
 		size: u64,
+	}
+
+	preferred_ext := make(map[Payload_Key]string, len(incoming.formats), context.temp_allocator)
+	for format in incoming.formats {
+		if ext := image_extension_for_mime(format.mime); ext != "" {
+			key := Payload_Key {
+				hash = format.hash,
+				size = format.size,
+			}
+			if _, exists := preferred_ext[key]; !exists {
+				preferred_ext[key] = ext
+			}
+		}
 	}
 
 	aggregate: sha2.Context_256
@@ -308,7 +322,10 @@ store_save_into_index :: proc(
 	for format, position in incoming.formats {
 		if format.size > s.limits.max_item_bytes ||
 		   logical_bytes > s.limits.max_item_bytes - format.size {
-			return nil, errf("clipboard item exceeds the %d byte limit", s.limits.max_item_bytes)
+			return nil, nil, errf(
+				"clipboard item exceeds the %d byte limit",
+				s.limits.max_item_bytes,
+			)
 		}
 		logical_bytes += format.size
 
@@ -321,7 +338,8 @@ store_save_into_index :: proc(
 		if existing, exists := known[key]; exists {
 			payload_name = existing
 		} else {
-			payload_name = fmt.tprintf("payload-%d", position)
+			ext := preferred_ext[key]
+			payload_name = fmt.tprintf("payload-%d%s", position, ext)
 			stored_bytes += format.size
 			known[key] = payload_name
 			append(&uniques, Unique_Payload{fmt_idx = position, payload = payload_name})
@@ -357,52 +375,52 @@ store_save_into_index :: proc(
 
 	now, nerr := now_ms()
 	if !err_is_nil(nerr) {
-		return nil, nerr
+		return nil, nil, nerr
 	}
 
 	items_dir, jerr := filepath.join({s.root, "items"}, context.temp_allocator)
 	if jerr != nil {
-		return nil, errf("failed to build items directory path: %v", jerr)
+		return nil, nil, errf("failed to build items directory path: %v", jerr)
 	}
 	final_dir, ferr := filepath.join({items_dir, id}, context.temp_allocator)
 	if ferr != nil {
-		return nil, errf("failed to build item directory path: %v", ferr)
+		return nil, nil, errf("failed to build item directory path: %v", ferr)
 	}
 
 	if !os.exists(final_dir) {
 		staging, st_err := os.make_directory_temp(items_dir, ".capture-*", context.temp_allocator)
 		if st_err != nil {
-			return nil, errf("failed to create staging directory: %v", st_err)
+			return nil, nil, errf("failed to create staging directory: %v", st_err)
 		}
 		cleanup_staging := true
 		defer if cleanup_staging {
 			_ = os.remove_all(staging)
 		}
 		if perr := set_private_dir(staging); !err_is_nil(perr) {
-			return nil, perr
+			return nil, nil, perr
 		}
 
 		for up in uniques {
 			src := incoming.formats[up.fmt_idx]
 			dst, derr := filepath.join({staging, up.payload}, context.temp_allocator)
 			if derr != nil {
-				return nil, errf("failed to build staging payload path: %v", derr)
+				return nil, nil, errf("failed to build staging payload path: %v", derr)
 			}
 			if !src.spilled && src.path == "" {
 				if werr := write_private_file(dst, src.data); !err_is_nil(werr) {
-					return nil, werr
+					return nil, nil, werr
 				}
 			} else {
 				allow_rename := strings.has_prefix(src.path, items_dir)
 				if cerr := stage_or_copy_payload(src.path, dst, src.size, allow_rename);
 				   !err_is_nil(cerr) {
-					return nil, cerr
+					return nil, nil, cerr
 				}
 			}
 		}
 
 		if rerr := os.rename(staging, final_dir); rerr != nil {
-			return nil, errf("failed to move staged item into place: %v", rerr)
+			return nil, nil, errf("failed to move staged item into place: %v", rerr)
 		}
 		cleanup_staging = false
 	}
@@ -422,7 +440,7 @@ store_save_into_index :: proc(
 		moved.last_used_at_ms = now
 		inject_at(&idx.items, 0, moved)
 	} else {
-		preview := extract_text_preview(incoming, alloc)
+		preview, text_truncated := extract_text_preview(incoming, alloc)
 		file: Maybe(Clipboard_File)
 		if p, has_p := preview.?; has_p {
 			file = clipboard_file(p, alloc)
@@ -444,18 +462,21 @@ store_save_into_index :: proc(
 			format_count    = len(owned_fmts),
 			formats         = owned_fmts,
 			text_preview    = preview,
+			text_truncated  = text_truncated,
 			file            = file,
 			image           = img,
 		}
 		inject_at(&idx.items, 0, new_item)
 	}
 
+	evicted_list := make([dynamic]string, 0, 4, context.temp_allocator)
 	total := index_stored_bytes(idx.items[:])
 	for limits_exceeded(s.limits, len(idx.items), total) {
 		if len(idx.items) == 0 {
 			break
 		}
 		removed := pop(&idx.items)
+		append(&evicted_list, strings.clone(removed.id, context.temp_allocator))
 		total = total - removed.stored_bytes if total >= removed.stored_bytes else 0
 		if item_dir, derr := filepath.join({s.root, "items", removed.id}, context.temp_allocator);
 		   derr == nil {
@@ -465,9 +486,12 @@ store_save_into_index :: proc(
 	}
 
 	if serr := store_save_index(s, idx.items[:]); !err_is_nil(serr) {
-		return nil, serr
+		return nil, nil, serr
 	}
-	return &idx.items[0], {}
+	if len(idx.items) == 0 {
+		return nil, evicted_list[:], {}
+	}
+	return &idx.items[0], evicted_list[:], {}
 }
 
 store_save_item :: proc(
@@ -482,7 +506,7 @@ store_save_item :: proc(
 	if !err_is_nil(lerr) {
 		return {}, lerr
 	}
-	ptr, serr := store_save_into_index(s, &idx, incoming)
+	ptr, _, serr := store_save_into_index(s, &idx, incoming)
 	if !err_is_nil(serr) {
 		return {}, serr
 	}
@@ -696,6 +720,9 @@ encode_index_items :: proc(items: []History_Item, allocator := context.allocator
 		if has_img {
 			flags |= 1 << 4
 		}
+		if item.text_truncated {
+			flags |= 1 << 5
+		}
 
 		append(&buf, flags)
 		bin_put_u16(&buf, u16(len(item.formats)))
@@ -725,6 +752,7 @@ encode_index_items :: proc(items: []History_Item, allocator := context.allocator
 		}
 		if img, ok := item.image.?; ok {
 			bin_put_str(&buf, img.mime)
+			bin_put_str(&buf, img.path)
 			bin_put_u32(&buf, u32(img.width))
 			bin_put_u32(&buf, u32(img.height))
 			bin_put_u64(&buf, img.size)
@@ -831,6 +859,7 @@ decode_index_items :: proc(
 			stored_bytes    = stored,
 			format_count    = int(fmt_count),
 			formats         = fmts,
+			text_truncated  = (flags & (1 << 5)) != 0,
 		}
 		parsed_count = i + 1
 
@@ -871,17 +900,20 @@ decode_index_items :: proc(
 		}
 		if (flags & (1 << 4)) != 0 {
 			im, okm := bin_get_str(data, &pos, clone_strings, allocator)
+			ip, okp := bin_get_str(data, &pos, clone_strings, allocator)
 			iw, okw := bin_get_u32(data, &pos)
 			ih, okh := bin_get_u32(data, &pos)
 			isz, oks := bin_get_u64(data, &pos)
-			if !okm || !okw || !okh || !oks {
+			if !okm || !okp || !okw || !okh || !oks {
 				if clone_strings {
 					delete(im, allocator)
+					delete(ip, allocator)
 				}
 				return nil, errs("corrupt index: truncated image metadata")
 			}
 			out[i].image = Clipboard_Image {
 				mime   = im,
+				path   = ip,
 				width  = int(iw),
 				height = int(ih),
 				size   = isz,
@@ -895,12 +927,63 @@ decode_index_items :: proc(
 // --- Capture-time metadata extraction ---
 
 @(private = "file")
+image_extension_for_mime :: proc(mime: string) -> string {
+	base := mime
+	if semi := strings.index_byte(base, ';'); semi >= 0 {
+		base = base[:semi]
+	}
+	base = strings.trim_space(base)
+	switch base {
+	case "image/png", "image/x-png":
+		return ".png"
+	case "image/jpeg", "image/jpg":
+		return ".jpg"
+	case "image/webp":
+		return ".webp"
+	case "image/gif":
+		return ".gif"
+	case "image/bmp", "image/x-ms-bmp":
+		return ".bmp"
+	case "image/svg+xml":
+		return ".svg"
+	case "image/tiff":
+		return ".tiff"
+	case "image/x-icon", "image/vnd.microsoft.icon":
+		return ".ico"
+	case "image/avif":
+		return ".avif"
+	case "image/heic":
+		return ".heic"
+	case "image/heif":
+		return ".heif"
+	case "image/jxl":
+		return ".jxl"
+	case "image/qoi":
+		return ".qoi"
+	case "image/tga", "image/x-tga":
+		return ".tga"
+	case "image/x-portable-pixmap":
+		return ".ppm"
+	case "image/x-portable-graymap":
+		return ".pgm"
+	case "image/x-portable-bitmap":
+		return ".pbm"
+	case "image/x-portable-anymap":
+		return ".pam"
+	}
+	return ""
+}
+
+@(private = "file")
 extract_text_preview :: proc(
 	incoming: Incoming_Item,
 	allocator := context.allocator,
-) -> Maybe(string) {
+) -> (
+	preview: Maybe(string),
+	truncated: bool,
+) {
 	if incoming.sensitive {
-		return nil
+		return nil, false
 	}
 	PRIORITY := [?]string {
 		"text/plain;charset=utf-8",
@@ -930,26 +1013,29 @@ extract_text_preview :: proc(
 		}
 	}
 	if chosen == nil {
-		return nil
+		return nil, false
 	}
 
+	is_truncated := chosen.size > u64(TEXT_PREVIEW_MAX_BYTES)
 	if !chosen.spilled && chosen.path == "" {
 		return utf8_lossy_clone(
-			chosen.data[:min(len(chosen.data), TEXT_PREVIEW_MAX_BYTES)],
-			allocator,
-		)
+				chosen.data[:min(len(chosen.data), TEXT_PREVIEW_MAX_BYTES)],
+				allocator,
+			),
+			is_truncated
 	}
 	if len(chosen.head) >= TEXT_PREVIEW_MAX_BYTES ||
 	   (len(chosen.head) > 0 && u64(len(chosen.head)) >= chosen.size) {
 		return utf8_lossy_clone(
-			chosen.head[:min(len(chosen.head), TEXT_PREVIEW_MAX_BYTES)],
-			allocator,
-		)
+				chosen.head[:min(len(chosen.head), TEXT_PREVIEW_MAX_BYTES)],
+				allocator,
+			),
+			is_truncated
 	}
 
 	f, oerr := os.open(chosen.path)
 	if oerr != nil {
-		return nil
+		return nil, false
 	}
 	defer os.close(f)
 
@@ -964,7 +1050,7 @@ extract_text_preview :: proc(
 			break
 		}
 	}
-	return utf8_lossy_clone(buf[:total], allocator)
+	return utf8_lossy_clone(buf[:total], allocator), is_truncated
 }
 
 @(private = "file")
@@ -974,6 +1060,9 @@ extract_clipboard_image :: proc(
 	formats: []Stored_Format,
 	allocator := context.allocator,
 ) -> Maybe(Clipboard_Image) {
+	if incoming.sensitive {
+		return nil
+	}
 	for f, i in incoming.formats {
 		if !strings.has_prefix(f.mime, "image/") {
 			continue
@@ -985,15 +1074,20 @@ extract_clipboard_image :: proc(
 		} else if len(f.head) > 0 {
 			dims, dok = image_dimensions_from_bytes(f.head)
 		}
-		if !dok && i < len(formats) {
+		img_path := ""
+		if i < len(formats) {
 			if p, jerr := filepath.join({final_dir, formats[i].payload}, context.temp_allocator);
 			   jerr == nil {
-				dims, dok = image_dimensions_from_file(p)
+				img_path = p
+				if !dok {
+					dims, dok = image_dimensions_from_file(p)
+				}
 			}
 		}
 		if dok {
 			return Clipboard_Image {
 				mime = strings.clone(f.mime, allocator),
+				path = strings.clone(img_path, allocator),
 				width = dims.width,
 				height = dims.height,
 				size = f.size,

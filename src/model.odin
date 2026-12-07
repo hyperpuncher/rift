@@ -11,6 +11,7 @@ Stored_Format :: struct {
 
 Clipboard_Image :: struct {
 	mime:   string,
+	path:   string,
 	width:  int,
 	height: int,
 	size:   u64,
@@ -36,6 +37,7 @@ History_Item :: struct {
 	format_count:    int,
 	formats:         []Stored_Format,
 	text_preview:    Maybe(string) `json:",omitempty"`,
+	text_truncated:  bool,
 	file:            Maybe(Clipboard_File) `json:",omitempty"`,
 	image:           Maybe(Clipboard_Image) `json:",omitempty"`,
 }
@@ -66,11 +68,13 @@ clipboard_image_clone :: proc(
 ) -> Clipboard_Image {
 	out := img
 	out.mime = strings.clone(img.mime, allocator)
+	out.path = strings.clone(img.path, allocator)
 	return out
 }
 
 clipboard_image_destroy :: proc(img: Clipboard_Image, allocator := context.allocator) {
 	delete(img.mime, allocator)
+	delete(img.path, allocator)
 }
 
 clipboard_file_clone :: proc(

@@ -5,8 +5,9 @@ import "core:strings"
 import "core:sys/linux"
 
 Api_Request :: struct {
-	command: string,
-	id:      string `json:",omitempty"`,
+	command:  string,
+	id:       string `json:",omitempty"`,
+	snapshot: Maybe(bool) `json:",omitempty"`,
 }
 
 History_Action :: enum {
@@ -30,10 +31,62 @@ history_action_str :: proc(action: History_Action) -> string {
 	return "stored"
 }
 
+Api_Ok_Response :: struct($T: typeid) {
+	ok:   bool,
+	data: T,
+}
+
+Api_Ok_Empty :: struct {
+	ok: bool,
+}
+
+Api_Error_Response :: struct {
+	ok:    bool,
+	error: string,
+}
+
+Api_Subscribe_Data :: struct {
+	revision: u64,
+	items:    Maybe([]History_Item) `json:",omitempty"`,
+}
+
+Api_Status_Data :: struct {
+	stored_items:     int,
+	stored_bytes:     u64,
+	assume_ownership: bool,
+	config:           Config,
+	seats:            int,
+}
+
+Api_History_Event :: struct {
+	event:    string,
+	revision: u64,
+	action:   string,
+	id:       Maybe(string) `json:",omitempty"`,
+	item:     Maybe(History_Item) `json:",omitempty"`,
+	evicted:  []string `json:",omitempty"`,
+}
+
 Api_Response_Raw :: struct {
 	ok:    bool,
 	data:  json.Value,
 	error: Maybe(string),
+}
+
+marshal_ndjson_line :: proc(
+	v: any,
+	allocator := context.temp_allocator,
+) -> (
+	line: []u8,
+	err: Err,
+) {
+	b := strings.builder_make(0, 128, allocator)
+	if jerr := json.marshal_to_builder(&b, v, opt = {spec = .JSON}); jerr != nil {
+		strings.builder_destroy(&b)
+		return nil, errf("failed to encode JSON: %v", jerr)
+	}
+	strings.write_byte(&b, '\n')
+	return b.buf[:], {}
 }
 
 unix_sockaddr_from_path :: proc(path: string) -> (addr: linux.Sock_Addr_Un, err: Err) {
@@ -170,9 +223,11 @@ api_connect_at :: proc(
 		return -1, false, terr
 	}
 
-	b := strings.builder_make(0, 96, context.temp_allocator)
-	json_write_api_request(&b, req)
-	if werr := fd_write_all(sock, b.buf[:]); !err_is_nil(werr) {
+	payload, merr := marshal_ndjson_line(req, context.temp_allocator)
+	if !err_is_nil(merr) {
+		return -1, false, merr
+	}
+	if werr := fd_write_all(sock, payload); !err_is_nil(werr) {
 		return -1, false, werr
 	}
 
@@ -309,7 +364,7 @@ api_subscribe_at :: proc(path: string) -> (reader: Fd_Line_Reader, err: Err) {
 	reader = Fd_Line_Reader {
 		fd = sock,
 	}
-	line, eof, rerr := fd_line_reader_next(&reader, 1024 * 1024, context.temp_allocator)
+	line, eof, rerr := fd_line_reader_next(&reader, 64 * 1024 * 1024, context.temp_allocator)
 	if !err_is_nil(rerr) {
 		return {}, rerr
 	}

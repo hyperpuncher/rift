@@ -100,7 +100,11 @@ rift/
     └── payload-*
 ```
 
-the private newline-delimited json api listens on `$XDG_RUNTIME_DIR/rift.sock`. a `subscribe` request streams revisioned events when history is stored, activated, deleted, or cleared.
+the private newline-delimited json api listens on `$XDG_RUNTIME_DIR/rift.sock` and accepts persistent connections (multiple commands on one socket, including alongside `subscribe`).
+
+- `{"command":"subscribe"}` streams revisioned `history_changed` events (`stored` includes `item` and any `evicted` ids, `activated` includes `item`, `deleted` includes `id`, `cleared` resets history).
+- `{"command":"subscribe","snapshot":true}` returns `{revision, items}` atomically in the initial response before streaming subsequent events.
+- `list`, `show`, `use`, `delete`, `clear`, and `status` can be sent over the same socket.
 
 ## license
 

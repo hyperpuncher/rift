@@ -3,6 +3,7 @@ package rift
 import "base:runtime"
 import "core:container/queue"
 import "core:encoding/endian"
+import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
@@ -11,6 +12,7 @@ import "core:sys/linux"
 import "core:sys/posix"
 import "core:testing"
 import "core:thread"
+import "core:time"
 
 @(test)
 test_config_creates_and_loads_default :: proc(t: ^testing.T) {
@@ -56,33 +58,51 @@ test_config_rejects_unknown_and_invalid_values :: proc(t: ^testing.T) {
 
 @(test)
 test_api_serializes_subscription_protocol :: proc(t: ^testing.T) {
-	b1 := strings.builder_make()
-	defer strings.builder_destroy(&b1)
-	json_write_api_request(&b1, Api_Request{command = "subscribe"})
-	testing.expect_value(t, strings.to_string(b1), "{\"command\":\"subscribe\"}\n")
+	l1, err1 := marshal_ndjson_line(Api_Request{command = "subscribe"}, context.allocator)
+	defer delete(l1)
+	testing.expect(t, err_is_nil(err1))
+	testing.expect_value(t, string(l1), "{\"command\":\"subscribe\"}\n")
 
-	b2 := strings.builder_make()
-	defer strings.builder_destroy(&b2)
-	json_write_api_event(&b2, 3, .Deleted, "item-id")
+	l1b, err1b := marshal_ndjson_line(
+		Api_Request{command = "subscribe", snapshot = true},
+		context.allocator,
+	)
+	defer delete(l1b)
+	testing.expect(t, err_is_nil(err1b))
+	testing.expect_value(t, string(l1b), "{\"command\":\"subscribe\",\"snapshot\":true}\n")
+
+	l2, err2 := marshal_ndjson_line(
+		Api_History_Event {
+			event = "history_changed",
+			revision = 3,
+			action = history_action_str(.Deleted),
+			id = "item-id",
+		},
+		context.allocator,
+	)
+	defer delete(l2)
+	testing.expect(t, err_is_nil(err2))
 	testing.expect_value(
 		t,
-		strings.to_string(b2),
+		string(l2),
 		"{\"event\":\"history_changed\",\"revision\":3,\"action\":\"deleted\",\"id\":\"item-id\"}\n",
 	)
 
-	b3 := strings.builder_make()
-	defer strings.builder_destroy(&b3)
-	json_write_api_event(&b3, 4, .Cleared, nil)
+	l3, err3 := marshal_ndjson_line(
+		Api_History_Event {
+			event = "history_changed",
+			revision = 4,
+			action = history_action_str(.Cleared),
+		},
+		context.allocator,
+	)
+	defer delete(l3)
+	testing.expect(t, err_is_nil(err3))
 	testing.expect_value(
 		t,
-		strings.to_string(b3),
+		string(l3),
 		"{\"event\":\"history_changed\",\"revision\":4,\"action\":\"cleared\"}\n",
 	)
-
-	b4 := strings.builder_make()
-	defer strings.builder_destroy(&b4)
-	json_write_escaped_string(&b4, "a\"b\\c\nd\te\x01")
-	testing.expect_value(t, strings.to_string(b4), "\"a\\\"b\\\\c\\nd\\te\\u0001\"")
 }
 
 @(private = "file")
@@ -127,17 +147,20 @@ test_storage_binary_index_roundtrip_and_dedup :: proc(t: ^testing.T) {
 	testing.expect_value(t, hdr.item_count, 1)
 	testing.expect_value(t, hdr.total_stored_bytes, u64(5))
 
-	// Verify zero-copy view load + zero-reflection JSON emission.
+	testing.expect(t, !saved.text_truncated)
+
+	// Verify zero-copy view load + JSON emission.
 	view, verr := store_load_view(&store)
 	defer index_view_destroy(&view)
 	testing.expect(t, err_is_nil(verr))
 	testing.expect_value(t, len(view.items), 1)
 	testing.expect_value(t, view.items[0].id, saved.id)
+	testing.expect(t, !view.items[0].text_truncated)
 
-	jb := strings.builder_make()
-	defer strings.builder_destroy(&jb)
-	json_write_history_items(&jb, view.items)
-	testing.expect(t, strings.contains(strings.to_string(jb), "\"text_preview\":\"hello\""))
+	encoded, merr := marshal_ndjson_line(view.items, context.allocator)
+	defer delete(encoded)
+	testing.expect(t, err_is_nil(merr))
+	testing.expect(t, strings.contains(string(encoded), "\"text_preview\":\"hello\""))
 
 	// Sensitive entry masks text_preview.
 	secret := transmute([]u8)string("secret")
@@ -178,7 +201,7 @@ test_storage_in_memory_index_crud_and_retention :: proc(t: ^testing.T) {
 		mem_format("one", transmute([]u8)string("123")),
 		mem_format("two", transmute([]u8)string("456")),
 	}
-	_, berr := store_save_into_index(
+	_, _, berr := store_save_into_index(
 		&store,
 		&idx,
 		Incoming_Item{formats = too_big[:], complete = true},
@@ -189,13 +212,23 @@ test_storage_in_memory_index_crud_and_retention :: proc(t: ^testing.T) {
 	f2 := [1]Incoming_Format{mem_format("text/plain", transmute([]u8)string("two"))}
 	f3 := [1]Incoming_Format{mem_format("text/plain", transmute([]u8)string("three"))}
 
-	p1, e1 := store_save_into_index(&store, &idx, Incoming_Item{formats = f1[:], complete = true})
+	p1, ev1, e1 := store_save_into_index(
+		&store,
+		&idx,
+		Incoming_Item{formats = f1[:], complete = true},
+	)
 	testing.expect(t, err_is_nil(e1))
+	testing.expect_value(t, len(ev1), 0)
 	id1 := strings.clone(p1.id)
 	defer delete(id1)
 
-	p2, e2 := store_save_into_index(&store, &idx, Incoming_Item{formats = f2[:], complete = true})
+	p2, ev2, e2 := store_save_into_index(
+		&store,
+		&idx,
+		Incoming_Item{formats = f2[:], complete = true},
+	)
 	testing.expect(t, err_is_nil(e2))
+	testing.expect_value(t, len(ev2), 0)
 	id2 := strings.clone(p2.id)
 	defer delete(id2)
 
@@ -206,8 +239,14 @@ test_storage_in_memory_index_crud_and_retention :: proc(t: ^testing.T) {
 	testing.expect_value(t, idx.items[0].id, id1)
 
 	// Third item evicts oldest (id2)
-	p3, e3 := store_save_into_index(&store, &idx, Incoming_Item{formats = f3[:], complete = true})
+	p3, ev3, e3 := store_save_into_index(
+		&store,
+		&idx,
+		Incoming_Item{formats = f3[:], complete = true},
+	)
 	testing.expect(t, err_is_nil(e3))
+	testing.expect_value(t, len(ev3), 1)
+	testing.expect_value(t, ev3[0], id2)
 	id3 := strings.clone(p3.id)
 	defer delete(id3)
 	testing.expect_value(t, len(idx.items), 2)
@@ -281,18 +320,31 @@ test_image_dimensions_and_file_metadata :: proc(t: ^testing.T) {
 	img, has_img := saved.image.?
 	testing.expect(t, has_img)
 	testing.expect_value(t, img.mime, "image/png")
+	testing.expect(t, strings.has_suffix(img.path, "payload-0.png"))
+	testing.expect(t, os.exists(img.path))
 	testing.expect_value(t, img.width, 2)
 	testing.expect_value(t, img.height, 3)
 	testing.expect_value(t, img.size, u64(len(png_header)))
 
-	// Verify image metadata survives binary index.bin roundtrip!
+	// Verify image metadata (including path) survives binary index.bin roundtrip!
 	view, verr := store_load_view(&store)
 	defer index_view_destroy(&view)
 	testing.expect(t, err_is_nil(verr))
 	vimg, has_vimg := view.items[0].image.?
 	testing.expect(t, has_vimg)
+	testing.expect_value(t, vimg.path, img.path)
 	testing.expect_value(t, vimg.width, 2)
 	testing.expect_value(t, vimg.height, 3)
+
+	// Sensitive image item masks image metadata.
+	sec_img, sec_err := store_save_item(
+		&store,
+		Incoming_Item{formats = fmts[:], sensitive = true, complete = true},
+	)
+	defer history_item_destroy(sec_img)
+	testing.expect(t, err_is_nil(sec_err))
+	_, sec_has_img := sec_img.image.?
+	testing.expect(t, !sec_has_img)
 
 	// File metadata from URI preview
 	audio_path, _ := filepath.join({tmp, "sample audio.ogg"}, context.allocator)
@@ -535,6 +587,7 @@ test_spilled_text_preview_reads_full_prefix_when_head_is_short :: proc(t: ^testi
 
 	preview, has_preview := saved.text_preview.?
 	testing.expect(t, has_preview)
+	testing.expect(t, saved.text_truncated)
 	testing.expect_value(t, len(preview), TEXT_PREVIEW_MAX_BYTES)
 	testing.expect_value(t, preview, string(body[:TEXT_PREVIEW_MAX_BYTES]))
 }
@@ -587,4 +640,135 @@ test_api_stale_socket_reports_unavailable :: proc(t: ^testing.T) {
 	_, unavail, rerr := api_request_at(sock_path, Api_Request{command = "status"})
 	testing.expect(t, unavail)
 	testing.expect(t, !err_is_nil(rerr))
+}
+
+@(test)
+test_persistent_socket_subscribe_snapshot_and_deltas :: proc(t: ^testing.T) {
+	tmp, _ := os.make_directory_temp("", "rift-test-persist-*", context.allocator)
+	defer {
+		_ = os.remove_all(tmp)
+		delete(tmp)
+	}
+	state_path, _ := filepath.join({tmp, "state"}, context.allocator)
+	defer delete(state_path)
+
+	store, serr := store_with_limits(
+		state_path,
+		Limits{max_items = 2, max_item_bytes = 1024, max_history_bytes = 4096},
+	)
+	defer store_destroy(&store)
+	testing.expect(t, err_is_nil(serr))
+
+	history, lerr := store_load_index(&store)
+	testing.expect(t, err_is_nil(lerr))
+
+	f0 := [1]Incoming_Format{mem_format("text/plain", transmute([]u8)string("initial"))}
+	p0, _, e0 := store_save_into_index(
+		&store,
+		&history,
+		Incoming_Item{formats = f0[:], complete = true},
+	)
+	testing.expect(t, err_is_nil(e0))
+	id0 := strings.clone(p0.id)
+	defer delete(id0)
+
+	sp: [2]posix.FD
+	testing.expect_value(t, posix.socketpair(.UNIX, .STREAM, nil, &sp), posix.result.OK)
+	server_fd := linux.Fd(sp[0])
+	client_fd := linux.Fd(sp[1])
+	defer linux.close(client_fd)
+	flags, _ := linux.fcntl(server_fd, linux.F_GETFL)
+	_ = linux.fcntl(server_fd, linux.F_SETFL, flags + {.NONBLOCK})
+
+	conn := wl_conn_init_fd(-1)
+	defer wl_conn_destroy(&conn)
+	state := Daemon_State {
+		history          = history,
+		clients          = make([dynamic]Api_Client, 0, 2),
+		assume_ownership = true,
+		config           = config_default(),
+	}
+	queue.init(&state.selections, 2)
+	defer daemon_state_destroy(&conn, &state)
+
+	append(
+		&state.clients,
+		Api_Client {
+			fd = server_fd,
+			read_buf = make([dynamic]u8, 0, 128),
+			write_buf = make([dynamic]u8, 0, 256),
+		},
+	)
+
+	// 1. Send subscribe with snapshot=true + status pipelined on the same persistent socket.
+	reqs := "{\"command\":\"subscribe\",\"snapshot\":true}\n{\"command\":\"status\"}\n"
+	testing.expect(t, err_is_nil(fd_write_all(client_fd, transmute([]u8)reqs)))
+	api_client_read_and_handle(0, &conn, &state, &store, time.tick_now())
+	testing.expect(t, state.clients[0].subscribed)
+
+	reader := Fd_Line_Reader {
+		fd = client_fd,
+	}
+	sub_line, eof1, rerr1 := fd_line_reader_next(&reader, 1024 * 1024, context.allocator)
+	defer delete(sub_line)
+	testing.expect(t, err_is_nil(rerr1) && !eof1)
+	sub_resp, perr1 := api_parse_response(sub_line, context.allocator)
+	defer api_response_destroy(&sub_resp)
+	testing.expect(t, err_is_nil(perr1) && sub_resp.ok)
+	sub_obj := sub_resp.data.(json.Object)
+	sub_items := sub_obj["items"].(json.Array)
+	testing.expect_value(t, len(sub_items), 1)
+
+	status_line, eof2, rerr2 := fd_line_reader_next(&reader, 1024 * 1024, context.allocator)
+	defer delete(status_line)
+	testing.expect(t, err_is_nil(rerr2) && !eof2)
+	status_resp, perr2 := api_parse_response(status_line, context.allocator)
+	defer api_response_destroy(&status_resp)
+	testing.expect(t, err_is_nil(perr2) && status_resp.ok)
+
+	// 2. Store two more items: second store evicts id0 and pushes item + evicted to subscriber.
+	f1 := [1]Incoming_Format{mem_format("text/plain", transmute([]u8)string("second"))}
+	p1, ev1, e1 := store_save_into_index(
+		&store,
+		&state.history,
+		Incoming_Item{formats = f1[:], complete = true},
+	)
+	testing.expect(t, err_is_nil(e1))
+	publish_history_event(&state, .Stored, p1.id, p1^, ev1)
+
+	f2 := [1]Incoming_Format{mem_format("text/plain", transmute([]u8)string("third"))}
+	p2, ev2, e2 := store_save_into_index(
+		&store,
+		&state.history,
+		Incoming_Item{formats = f2[:], complete = true},
+	)
+	testing.expect(t, err_is_nil(e2))
+	publish_history_event(&state, .Stored, p2.id, p2^, ev2)
+
+	ev_line1, _, _ := fd_line_reader_next(&reader, 1024 * 1024, context.allocator)
+	defer delete(ev_line1)
+	testing.expect(t, strings.contains(ev_line1, "\"action\":\"stored\""))
+	testing.expect(t, strings.contains(ev_line1, "\"text_preview\":\"second\""))
+
+	ev_line2, _, _ := fd_line_reader_next(&reader, 1024 * 1024, context.allocator)
+	defer delete(ev_line2)
+	testing.expect(t, strings.contains(ev_line2, "\"text_preview\":\"third\""))
+	testing.expect(t, strings.contains(ev_line2, fmt.tprintf("\"evicted\":[\"%s\"]", id0)))
+
+	// 3. Send delete command over the SAME subscribed socket -> gets ok response + deleted event.
+	del_req, _ := marshal_ndjson_line(
+		Api_Request{command = "delete", id = p2.id[:12]},
+		context.allocator,
+	)
+	defer delete(del_req)
+	testing.expect(t, err_is_nil(fd_write_all(client_fd, del_req)))
+	api_client_read_and_handle(0, &conn, &state, &store, time.tick_now())
+
+	del_resp_line, _, _ := fd_line_reader_next(&reader, 1024 * 1024, context.allocator)
+	defer delete(del_resp_line)
+	testing.expect_value(t, del_resp_line, "{\"ok\":true}")
+
+	del_ev_line, _, _ := fd_line_reader_next(&reader, 1024 * 1024, context.allocator)
+	defer delete(del_ev_line)
+	testing.expect(t, strings.contains(del_ev_line, "\"action\":\"deleted\""))
 }

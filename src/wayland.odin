@@ -19,6 +19,7 @@ import "core:time"
 SDL_SOURCE_ID_MIME :: "application/x-sdl3-source-id"
 CAPTURE_SPILL_THRESHOLD :: 64 * 1024
 API_MAX_REQUEST_BYTES :: 64 * 1024
+API_MAX_WRITE_BYTES :: 16 * 1024 * 1024
 
 @(private = "file")
 g_signal_write_fd: linux.Fd = -1
@@ -135,11 +136,16 @@ Pending_Seat :: struct {
 	version: u32,
 }
 
-@(private = "file")
-Pending_Api_Client :: struct {
-	fd:       linux.Fd,
-	buf:      [dynamic]u8,
-	deadline: time.Tick,
+Api_Client :: struct {
+	fd:                linux.Fd,
+	read_buf:          [dynamic]u8,
+	write_buf:         [dynamic]u8,
+	write_offset:      int,
+	subscribed:        bool,
+	read_eof:          bool,
+	close_after_write: bool,
+	dead:              bool,
+	idle_deadline:     time.Tick,
 }
 
 @(private = "file")
@@ -186,7 +192,6 @@ Active_Capture :: struct {
 	captured:        [dynamic]Captured_Entry,
 }
 
-@(private = "file")
 Daemon_State :: struct {
 	registry_id:       u32,
 	manager_id:        u32,
@@ -201,8 +206,7 @@ Daemon_State :: struct {
 	list_json_cache:   []u8,
 	list_json_rev:     u64,
 	list_json_valid:   bool,
-	pending_clients:   [dynamic]Pending_Api_Client,
-	subscribers:       [dynamic]linux.Fd,
+	clients:           [dynamic]Api_Client,
 	has_sensitive_exp: bool,
 	sensitive_exp_id:  string,
 	sensitive_exp_at:  time.Tick,
@@ -255,7 +259,6 @@ active_capture_abort :: proc(conn: ^Wl_Conn, cap: ^Active_Capture) {
 	cap^ = {}
 }
 
-@(private = "file")
 daemon_state_destroy :: proc(conn: ^Wl_Conn, state: ^Daemon_State) {
 	active_capture_abort(conn, &state.capture)
 	for _, &seat in state.seats {
@@ -278,16 +281,10 @@ daemon_state_destroy :: proc(conn: ^Wl_Conn, state: ^Daemon_State) {
 	history_index_destroy(&state.history)
 	delete(state.list_json_cache)
 
-	for &pc in state.pending_clients {
-		linux.close(pc.fd)
-		delete(pc.buf)
+	for &c in state.clients {
+		api_client_destroy(&c)
 	}
-	delete(state.pending_clients)
-
-	for fd in state.subscribers {
-		linux.close(fd)
-	}
-	delete(state.subscribers)
+	delete(state.clients)
 
 	delete(state.sensitive_exp_id)
 	for t in state.send_threads {
@@ -522,8 +519,7 @@ observe :: proc(
 		offer_to_seat    = make(map[u32]u32, 16),
 		source_to_seat   = make(map[u32]u32, 4),
 		history          = history,
-		pending_clients  = make([dynamic]Pending_Api_Client, 0, 8),
-		subscribers      = make([dynamic]linux.Fd, 0, 8),
+		clients          = make([dynamic]Api_Client, 0, 8),
 		send_threads     = make([dynamic]^thread.Thread, 0, 8),
 		assume_ownership = assume_ownership,
 		config           = cfg,
@@ -576,14 +572,17 @@ observe :: proc(
 			delete(expired)
 		}
 
-		for i := len(state.pending_clients) - 1; i >= 0; i -= 1 {
-			if time.tick_diff(now_tick, state.pending_clients[i].deadline) <= 0 {
-				write_api_error(state.pending_clients[i].fd, "API request timed out")
-				linux.close(state.pending_clients[i].fd)
-				delete(state.pending_clients[i].buf)
-				ordered_remove(&state.pending_clients, i)
+		for &c in state.clients {
+			if !c.subscribed &&
+			   !c.read_eof &&
+			   !c.close_after_write &&
+			   !api_client_has_pending_write(&c) &&
+			   time.tick_diff(now_tick, c.idle_deadline) <= 0 {
+				api_client_queue_error(&c, "API request timed out")
+				c.close_after_write = true
 			}
 		}
+		sweep_api_clients(&state)
 
 		if state.capture.active {
 			if cerr := advance_capture_state(&conn, &state, store, now_tick); !err_is_nil(cerr) {
@@ -624,14 +623,17 @@ observe :: proc(
 		append(&poll_fds, linux.Poll_Fd{fd = api_fd, events = {.IN}})
 		append(&poll_fds, linux.Poll_Fd{fd = sig_read_fd, events = {.IN}})
 
-		sub_start := len(poll_fds)
-		for sub_fd in state.subscribers {
-			append(&poll_fds, linux.Poll_Fd{fd = sub_fd, events = {.IN}})
-		}
-
-		api_start := len(poll_fds)
-		for pc in state.pending_clients {
-			append(&poll_fds, linux.Poll_Fd{fd = pc.fd, events = {.IN}})
+		client_start := len(poll_fds)
+		client_count := len(state.clients)
+		for &c in state.clients {
+			ev: linux.Fd_Poll_Events
+			if !c.read_eof && !c.close_after_write {
+				ev += {.IN}
+			}
+			if api_client_has_pending_write(&c) {
+				ev += {.OUT}
+			}
+			append(&poll_fds, linux.Poll_Fd{fd = c.fd, events = ev})
 		}
 
 		pipe_start := len(poll_fds)
@@ -659,22 +661,22 @@ observe :: proc(
 			return {}
 		}
 
-		for i := len(state.subscribers) - 1; i >= 0; i -= 1 {
-			if poll_fds[sub_start + i].revents != {} {
-				linux.close(state.subscribers[i])
-				ordered_remove(&state.subscribers, i)
-			}
-		}
-
-		for i := len(state.pending_clients) - 1; i >= 0; i -= 1 {
-			if poll_fds[api_start + i].revents == {} {
-				continue
-			}
-			if read_pending_api_client(&state.pending_clients[i]) {
-				pc := state.pending_clients[i]
-				ordered_remove(&state.pending_clients, i)
-				finish_api_client(pc.fd, string(pc.buf[:]), &conn, &state, store)
-				delete(pc.buf)
+		if client_count > 0 {
+			client_now := time.tick_now()
+			for i in 0 ..< client_count {
+				rev := poll_fds[client_start + i].revents
+				if rev == {} {
+					continue
+				}
+				if .OUT in rev {
+					api_client_flush_write(&state.clients[i])
+				}
+				if (.IN in rev || .HUP in rev || .ERR in rev) &&
+				   !state.clients[i].dead &&
+				   !state.clients[i].read_eof &&
+				   !state.clients[i].close_after_write {
+					api_client_read_and_handle(i, &conn, &state, store, client_now)
+				}
 			}
 		}
 
@@ -696,22 +698,28 @@ observe :: proc(
 					log_warn("failed to accept API client: %v", aerr)
 					break
 				}
-				pc := Pending_Api_Client {
-					fd       = client_fd,
-					buf      = make([dynamic]u8, 0, 128),
-					deadline = time.tick_add(
-						accept_now,
-						time.Duration(API_TIMEOUT_SECONDS) * time.Second,
-					),
-				}
-				if read_pending_api_client(&pc) {
-					finish_api_client(pc.fd, string(pc.buf[:]), &conn, &state, store)
-					delete(pc.buf)
-				} else {
-					append(&state.pending_clients, pc)
-				}
+				append(
+					&state.clients,
+					Api_Client {
+						fd = client_fd,
+						read_buf = make([dynamic]u8, 0, 128),
+						write_buf = make([dynamic]u8, 0, 256),
+						idle_deadline = time.tick_add(
+							accept_now,
+							time.Duration(API_TIMEOUT_SECONDS) * time.Second,
+						),
+					},
+				)
+				api_client_read_and_handle(
+					len(state.clients) - 1,
+					&conn,
+					&state,
+					store,
+					accept_now,
+				)
 			}
 		}
+		sweep_api_clients(&state)
 
 		if state.capture.active && len(pipe_poll_map) > 0 {
 			cap_now := time.tick_now()
@@ -775,8 +783,13 @@ compute_poll_timeout_ms :: proc(state: ^Daemon_State, now: time.Tick) -> i32 {
 	if state.has_sensitive_exp {
 		consider(state.sensitive_exp_at, now, &has_deadline, &min_ns)
 	}
-	for pc in state.pending_clients {
-		consider(pc.deadline, now, &has_deadline, &min_ns)
+	for &c in state.clients {
+		if !c.subscribed &&
+		   !c.read_eof &&
+		   !c.close_after_write &&
+		   !api_client_has_pending_write(&c) {
+			consider(c.idle_deadline, now, &has_deadline, &min_ns)
+		}
 	}
 	if state.capture.active {
 		stream_timeout := time.Duration(state.config.stream_timeout_seconds) * time.Second
@@ -803,31 +816,92 @@ compute_poll_timeout_ms :: proc(state: ^Daemon_State, now: time.Tick) -> i32 {
 }
 
 @(private = "file")
-read_pending_api_client :: proc(pc: ^Pending_Api_Client) -> bool {
-	tmp: [4096]u8
-	for {
-		n, err := linux.read(pc.fd, tmp[:])
-		if err == .EINTR {
+api_client_destroy :: proc(c: ^Api_Client) {
+	if c.fd >= 0 {
+		linux.close(c.fd)
+		c.fd = -1
+	}
+	delete(c.read_buf)
+	delete(c.write_buf)
+}
+
+@(private = "file")
+api_client_has_pending_write :: #force_inline proc(c: ^Api_Client) -> bool {
+	return c.write_offset < len(c.write_buf)
+}
+
+@(private = "file")
+api_client_should_remove :: #force_inline proc(c: ^Api_Client) -> bool {
+	return c.dead || ((c.read_eof || c.close_after_write) && !api_client_has_pending_write(c))
+}
+
+@(private = "file")
+sweep_api_clients :: proc(state: ^Daemon_State) {
+	for i := len(state.clients) - 1; i >= 0; i -= 1 {
+		if api_client_should_remove(&state.clients[i]) {
+			api_client_destroy(&state.clients[i])
+			ordered_remove(&state.clients, i)
+		}
+	}
+}
+
+@(private = "file")
+api_client_flush_write :: proc(c: ^Api_Client) {
+	if c.dead || c.fd < 0 {
+		return
+	}
+	for c.write_offset < len(c.write_buf) {
+		n, serr := linux.send(c.fd, c.write_buf[c.write_offset:], {.NOSIGNAL, .DONTWAIT})
+		if serr == .EINTR {
 			continue
 		}
-		if err == .EAGAIN || err == .EWOULDBLOCK {
-			return false
+		if serr == .EAGAIN || serr == .EWOULDBLOCK {
+			break
 		}
-		if err != .NONE || n == 0 {
-			return true
+		if serr != .NONE || n == 0 {
+			c.dead = true
+			return
 		}
-		for i in 0 ..< n {
-			if tmp[i] == '\n' {
-				append(&pc.buf, ..tmp[:i])
-				return true
-			}
-		}
-		if len(pc.buf) + n > API_MAX_REQUEST_BYTES {
-			clear(&pc.buf)
-			return true
-		}
-		append(&pc.buf, ..tmp[:n])
+		c.write_offset += n
 	}
+	if c.write_offset >= len(c.write_buf) {
+		clear(&c.write_buf)
+		c.write_offset = 0
+	} else if c.write_offset > 4096 {
+		rem := len(c.write_buf) - c.write_offset
+		copy(c.write_buf[:rem], c.write_buf[c.write_offset:])
+		resize(&c.write_buf, rem)
+		c.write_offset = 0
+	}
+}
+
+@(private = "file")
+api_client_queue_bytes :: proc(c: ^Api_Client, data: []u8) {
+	if c.dead {
+		return
+	}
+	pending := len(c.write_buf) - c.write_offset
+	if pending + len(data) > API_MAX_WRITE_BYTES {
+		c.dead = true
+		return
+	}
+	append(&c.write_buf, ..data)
+	api_client_flush_write(c)
+}
+
+@(private = "file")
+api_client_queue_json :: proc(c: ^Api_Client, v: any) {
+	payload, merr := marshal_ndjson_line(v, context.temp_allocator)
+	if !err_is_nil(merr) {
+		log_warn("failed to encode API response: %s", merr.msg)
+		return
+	}
+	api_client_queue_bytes(c, payload)
+}
+
+@(private = "file")
+api_client_queue_error :: proc(c: ^Api_Client, message: string) {
+	api_client_queue_json(c, Api_Error_Response{ok = false, error = message})
 }
 
 @(private = "file")
@@ -1185,7 +1259,7 @@ advance_capture_state :: proc(
 		return {}
 	}
 
-	saved, serr := store_save_into_index(
+	saved, evicted, serr := store_save_into_index(
 		store,
 		&state.history,
 		Incoming_Item{formats = formats, sensitive = sensitive, complete = complete},
@@ -1194,8 +1268,11 @@ advance_capture_state :: proc(
 	if !err_is_nil(serr) {
 		return serr
 	}
+	if saved == nil {
+		return {}
+	}
 
-	publish_history_event(state, .Stored, saved.id)
+	publish_history_event(state, .Stored, saved.id, saved^, evicted)
 	log_info(
 		"stored clipboard item seat=%d id=%s formats=%d advertised_formats=%d complete=%v",
 		seat_name,
@@ -1535,21 +1612,93 @@ clear_active_item :: proc(conn: ^Wl_Conn, state: ^Daemon_State, item_id: string)
 	}
 }
 
+api_client_read_and_handle :: proc(
+	client_idx: int,
+	conn: ^Wl_Conn,
+	state: ^Daemon_State,
+	store: ^Store,
+	now: time.Tick,
+) {
+	tmp: [4096]u8
+	for {
+		c := &state.clients[client_idx]
+		if c.dead || c.read_eof || c.close_after_write {
+			return
+		}
+		n, rerr := linux.read(c.fd, tmp[:])
+		if rerr == .EINTR {
+			continue
+		}
+		if rerr == .EAGAIN || rerr == .EWOULDBLOCK {
+			return
+		}
+		if rerr != .NONE {
+			c.dead = true
+			return
+		}
+		if n == 0 {
+			if len(c.read_buf) > 0 {
+				line := strings.clone(string(c.read_buf[:]), context.temp_allocator)
+				clear(&c.read_buf)
+				handle_api_line(client_idx, line, conn, state, store)
+			}
+			state.clients[client_idx].read_eof = true
+			return
+		}
+
+		start := 0
+		for i in 0 ..< n {
+			if tmp[i] != '\n' {
+				continue
+			}
+			c = &state.clients[client_idx]
+			line: string
+			if len(c.read_buf) == 0 {
+				line = string(tmp[start:i])
+			} else {
+				if len(c.read_buf) + (i - start) > API_MAX_REQUEST_BYTES {
+					clear(&c.read_buf)
+					api_client_queue_error(c, "API request exceeded maximum length")
+					c.close_after_write = true
+					return
+				}
+				append(&c.read_buf, ..tmp[start:i])
+				line = strings.clone(string(c.read_buf[:]), context.temp_allocator)
+				clear(&c.read_buf)
+			}
+			c.idle_deadline = time.tick_add(now, time.Duration(API_TIMEOUT_SECONDS) * time.Second)
+			handle_api_line(client_idx, line, conn, state, store)
+			start = i + 1
+			if state.clients[client_idx].dead || state.clients[client_idx].close_after_write {
+				return
+			}
+		}
+
+		if start < n {
+			c = &state.clients[client_idx]
+			rem := n - start
+			if len(c.read_buf) + rem > API_MAX_REQUEST_BYTES {
+				clear(&c.read_buf)
+				api_client_queue_error(c, "API request exceeded maximum length")
+				c.close_after_write = true
+				return
+			}
+			append(&c.read_buf, ..tmp[start:n])
+		}
+	}
+}
+
 @(private = "file")
-finish_api_client :: proc(
-	client_fd: linux.Fd,
+handle_api_line :: proc(
+	client_idx: int,
 	line: string,
 	conn: ^Wl_Conn,
 	state: ^Daemon_State,
 	store: ^Store,
 ) {
-	close_client := true
-	defer if close_client {
-		linux.close(client_fd)
-	}
-
+	c := &state.clients[client_idx]
 	if len(strings.trim_space(line)) == 0 {
-		write_api_error(client_fd, "empty API request")
+		api_client_queue_error(c, "empty API request")
 		return
 	}
 
@@ -1562,48 +1711,44 @@ finish_api_client :: proc(
 		flags = {.Skip_Validation},
 	)
 	if uerr != nil {
-		write_api_error(client_fd, fmt.tprintf("invalid API request: %v", uerr))
+		api_client_queue_error(c, fmt.tprintf("invalid API request: %v", uerr))
 		return
 	}
-
-	if req.command == "subscribe" {
-		b := strings.builder_make(0, 64, context.temp_allocator)
-		json_write_subscribe_ok(&b, state.history_revision)
-		if err := fd_write_all(client_fd, b.buf[:]); !err_is_nil(err) {
-			log_warn("failed to start API subscription: %s", err.msg)
-			return
-		}
-		append(&state.subscribers, client_fd)
-		close_client = false
-		return
-	}
-
-	if flags, ferr := linux.fcntl(client_fd, linux.F_GETFL); ferr == .NONE {
-		_ = linux.fcntl(client_fd, linux.F_SETFL, flags - {.NONBLOCK})
-	}
-	_ = set_socket_timeout(client_fd, API_TIMEOUT_SECONDS)
 
 	switch req.command {
+	case "subscribe":
+		c.subscribed = true
+		sub_data := Api_Subscribe_Data {
+			revision = state.history_revision,
+		}
+		if want_snap, has_snap := req.snapshot.?; has_snap && want_snap {
+			sub_data.items = state.history.items[:]
+		}
+		api_client_queue_json(c, Api_Ok_Response(Api_Subscribe_Data){ok = true, data = sub_data})
+
 	case "list":
-		write_cached_list(client_fd, state)
+		queue_cached_list(c, state)
 
 	case "show":
 		pos, ferr := index_find_by_prefix(state.history.items[:], req.id)
 		if !err_is_nil(ferr) {
-			write_api_error(client_fd, ferr.msg)
+			api_client_queue_error(c, ferr.msg)
 			return
 		}
-		write_api_item(client_fd, state.history.items[pos])
+		api_client_queue_json(
+			c,
+			Api_Ok_Response(History_Item){ok = true, data = state.history.items[pos]},
+		)
 
 	case "use":
 		item, aerr := store_activate_in_index(store, &state.history, req.id)
 		if !err_is_nil(aerr) {
-			write_api_error(client_fd, aerr.msg)
+			api_client_queue_error(c, aerr.msg)
 			return
 		}
 		cancel_sensitive_expiration(state)
 		if len(state.seats) == 0 {
-			write_api_error(client_fd, "no Wayland seats are available")
+			api_client_queue_error(c, "no Wayland seats are available")
 			return
 		}
 		seat_names := make([dynamic]u32, 0, len(state.seats), context.temp_allocator)
@@ -1612,7 +1757,7 @@ finish_api_client :: proc(
 		}
 		for sn in seat_names {
 			if oerr := own_selection(conn, state, store, sn, item); !err_is_nil(oerr) {
-				write_api_error(client_fd, oerr.msg)
+				api_client_queue_error(c, oerr.msg)
 				return
 			}
 		}
@@ -1624,121 +1769,95 @@ finish_api_client :: proc(
 			)
 			state.has_sensitive_exp = true
 		}
-		publish_history_event(state, .Activated, item.id)
-		write_api_item(client_fd, item^)
+		api_client_queue_json(c, Api_Ok_Response(History_Item){ok = true, data = item^})
+		publish_history_event(state, .Activated, item.id, item^, nil)
 
 	case "delete":
 		deleted_id, derr := store_delete_in_index(store, &state.history, req.id)
 		if !err_is_nil(derr) {
-			write_api_error(client_fd, derr.msg)
+			api_client_queue_error(c, derr.msg)
 			return
 		}
-		publish_history_event(state, .Deleted, deleted_id)
-		write_api_empty(client_fd)
+		api_client_queue_json(c, Api_Ok_Empty{ok = true})
+		publish_history_event(state, .Deleted, deleted_id, nil, nil)
 
 	case "clear":
 		if cerr := store_clear_in_index(store, &state.history); !err_is_nil(cerr) {
-			write_api_error(client_fd, cerr.msg)
+			api_client_queue_error(c, cerr.msg)
 			return
 		}
-		publish_history_event(state, .Cleared, nil)
-		write_api_empty(client_fd)
+		api_client_queue_json(c, Api_Ok_Empty{ok = true})
+		publish_history_event(state, .Cleared, nil, nil, nil)
 
 	case "status":
-		b := strings.builder_make(0, 256, context.temp_allocator)
-		json_write_daemon_status_ok(
-			&b,
-			len(state.history.items),
-			index_stored_bytes(state.history.items[:]),
-			state.assume_ownership,
-			state.config,
-			len(state.seats),
-		)
-		if err := fd_write_all(client_fd, b.buf[:]); !err_is_nil(err) {
-			log_warn("failed to write API response: %s", err.msg)
+		status_data := Api_Status_Data {
+			stored_items     = len(state.history.items),
+			stored_bytes     = index_stored_bytes(state.history.items[:]),
+			assume_ownership = state.assume_ownership,
+			config           = state.config,
+			seats            = len(state.seats),
 		}
+		api_client_queue_json(c, Api_Ok_Response(Api_Status_Data){ok = true, data = status_data})
 
 	case:
-		write_api_error(client_fd, fmt.tprintf("unknown API command %q", req.command))
+		api_client_queue_error(c, fmt.tprintf("unknown API command %q", req.command))
 	}
 }
 
 @(private = "file")
-write_api_item :: proc(fd: linux.Fd, item: History_Item) {
-	b := strings.builder_make(0, 384, context.temp_allocator)
-	strings.write_string(&b, "{\"ok\":true,\"data\":")
-	json_write_history_item(&b, item)
-	strings.write_string(&b, "}\n")
-	if err := fd_write_all(fd, b.buf[:]); !err_is_nil(err) {
-		log_warn("failed to write API response: %s", err.msg)
-	}
-}
-
-@(private = "file")
-write_cached_list :: proc(fd: linux.Fd, state: ^Daemon_State) {
+queue_cached_list :: proc(c: ^Api_Client, state: ^Daemon_State) {
 	if !state.list_json_valid || state.list_json_rev != state.history_revision {
 		delete(state.list_json_cache)
 		state.list_json_cache = nil
-		b := strings.builder_make(0, max(len(state.history.items) * 320, 64))
-		strings.write_string(&b, "{\"ok\":true,\"data\":")
-		json_write_history_items(&b, state.history.items[:])
-		strings.write_string(&b, "}\n")
-		state.list_json_cache = b.buf[:]
+		encoded, merr := marshal_ndjson_line(
+			Api_Ok_Response([]History_Item){ok = true, data = state.history.items[:]},
+			allocator = context.allocator,
+		)
+		if !err_is_nil(merr) {
+			api_client_queue_error(c, merr.msg)
+			return
+		}
+		state.list_json_cache = encoded
 		state.list_json_rev = state.history_revision
 		state.list_json_valid = true
 	}
-	if err := fd_write_all(fd, state.list_json_cache); !err_is_nil(err) {
-		log_warn("failed to write API response: %s", err.msg)
-	}
+	api_client_queue_bytes(c, state.list_json_cache)
 }
 
-@(private = "file")
-write_api_empty :: proc(fd: linux.Fd) {
-	msg := "{\"ok\":true}\n"
-	if err := fd_write_all(fd, transmute([]u8)msg); !err_is_nil(err) {
-		log_warn("failed to write API response: %s", err.msg)
-	}
-}
-
-@(private = "file")
-write_api_error :: proc(fd: linux.Fd, message: string) {
-	b := strings.builder_make(0, 96, context.temp_allocator)
-	strings.write_string(&b, "{\"ok\":false,\"error\":")
-	json_write_escaped_string(&b, message)
-	strings.write_string(&b, "}\n")
-	if err := fd_write_all(fd, b.buf[:]); !err_is_nil(err) {
-		log_warn("failed to write API error response: %s", err.msg)
-	}
-}
-
-@(private = "file")
-publish_history_event :: proc(state: ^Daemon_State, action: History_Action, id: Maybe(string)) {
+publish_history_event :: proc(
+	state: ^Daemon_State,
+	action: History_Action,
+	id: Maybe(string),
+	item: Maybe(History_Item),
+	evicted: []string,
+) {
 	state.history_revision += 1
-	if len(state.subscribers) == 0 {
+	has_sub := false
+	for &c in state.clients {
+		if c.subscribed && !c.dead {
+			has_sub = true
+			break
+		}
+	}
+	if !has_sub {
 		return
 	}
-	b := strings.builder_make(0, 128, context.temp_allocator)
-	json_write_api_event(&b, state.history_revision, action, id)
-	bytes := b.buf[:]
-
-	for i := len(state.subscribers) - 1; i >= 0; i -= 1 {
-		sub_fd := state.subscribers[i]
-		offset := 0
-		failed := false
-		for offset < len(bytes) {
-			n, serr := linux.send(sub_fd, bytes[offset:], {.NOSIGNAL, .DONTWAIT})
-			if serr == .EINTR {
-				continue
-			}
-			if serr != .NONE || n == 0 {
-				failed = true
-				break
-			}
-			offset += n
-		}
-		if failed {
-			linux.close(sub_fd)
-			ordered_remove(&state.subscribers, i)
+	ev := Api_History_Event {
+		event    = "history_changed",
+		revision = state.history_revision,
+		action   = history_action_str(action),
+		id       = id,
+		item     = item,
+		evicted  = evicted,
+	}
+	bytes, merr := marshal_ndjson_line(ev, context.temp_allocator)
+	if !err_is_nil(merr) {
+		log_warn("failed to encode history event: %s", merr.msg)
+		return
+	}
+	for &c in state.clients {
+		if c.subscribed && !c.dead {
+			api_client_queue_bytes(&c, bytes)
 		}
 	}
 }

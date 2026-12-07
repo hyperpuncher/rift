@@ -137,7 +137,14 @@ config_write_default :: proc(path: string, cfg: Config) -> Err {
 		return perr
 	}
 	b := strings.builder_make(0, 256, context.temp_allocator)
-	json_write_config_pretty(&b, cfg)
+	if jerr := json.marshal_to_builder(
+		&b,
+		cfg,
+		opt = {spec = .JSON, pretty = true, use_spaces = true, spaces = 2},
+	); jerr != nil {
+		return errf("failed to encode default configuration: %v", jerr)
+	}
+	strings.write_byte(&b, '\n')
 	return atomic_write_private_file(path, b.buf[:])
 }
 

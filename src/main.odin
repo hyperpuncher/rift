@@ -233,10 +233,11 @@ cmd_list :: proc(store: ^Store, as_json: bool) -> Err {
 		if !err_is_nil(verr) {
 			return verr
 		}
-		b := strings.builder_make(0, max(len(view.items) * 320, 4), context.temp_allocator)
-		json_write_history_items(&b, view.items)
-		strings.write_byte(&b, '\n')
-		_, _ = os.write(os.stdout, b.buf[:])
+		encoded, merr := marshal_ndjson_line(view.items, context.temp_allocator)
+		if !err_is_nil(merr) {
+			return merr
+		}
+		_, _ = os.write(os.stdout, encoded)
 		return {}
 	}
 
@@ -349,7 +350,7 @@ cmd_watch :: proc(scratch: ^mem.Dynamic_Arena) -> Err {
 
 	for {
 		mem.dynamic_arena_reset(scratch)
-		line, eof, rerr := fd_line_reader_next(&reader, 1024 * 1024, context.temp_allocator)
+		line, eof, rerr := fd_line_reader_next(&reader, 16 * 1024 * 1024, context.temp_allocator)
 		if !err_is_nil(rerr) {
 			return rerr
 		}
@@ -416,30 +417,43 @@ cmd_status :: proc(store: ^Store, settings: Config, cfg_path: string, sdir: stri
 		stored_bytes = hdr.total_stored_bytes
 	}
 
-	b := strings.builder_make(0, 512, context.temp_allocator)
-	strings.write_string(&b, "{\n  \"config_file\": ")
-	json_write_escaped_string(&b, cfg_path)
-	strings.write_string(&b, ",\n  \"state_directory\": ")
-	json_write_escaped_string(&b, sdir)
-	fmt.sbprintf(
-		&b,
-		",\n  \"stored_items\": %d,\n  \"stored_bytes\": %d,\n  \"maximum_items\": %d,\n  \"maximum_item_bytes\": %d,\n  \"maximum_history_bytes\": %d,\n  \"mime_inactivity_timeout_seconds\": %d,\n  \"mime_retries\": %d,\n  \"sensitive_activation_timeout_seconds\": %d,\n  \"daemon_running\": %s,\n  \"assume_ownership\": ",
-		stored_items,
-		stored_bytes,
-		effective.max_items,
-		config_max_item_bytes(effective),
-		config_max_history_bytes(effective),
-		effective.stream_timeout_seconds,
-		effective.mime_retries,
-		effective.sensitive_timeout_seconds,
-		"true" if running else "false",
-	)
-	if ao, has_ao := assume_ownership.?; has_ao {
-		json_write_bool(&b, ao)
-	} else {
-		strings.write_string(&b, "null")
+	Cli_Status :: struct {
+		config_file:                          string,
+		state_directory:                      string,
+		stored_items:                         int,
+		stored_bytes:                         u64,
+		maximum_items:                        int,
+		maximum_item_bytes:                   u64,
+		maximum_history_bytes:                u64,
+		mime_inactivity_timeout_seconds:      u64,
+		mime_retries:                         int,
+		sensitive_activation_timeout_seconds: u64,
+		daemon_running:                       bool,
+		assume_ownership:                     Maybe(bool),
 	}
-	strings.write_string(&b, "\n}\n")
+	status_out := Cli_Status {
+		config_file                          = cfg_path,
+		state_directory                      = sdir,
+		stored_items                         = stored_items,
+		stored_bytes                         = stored_bytes,
+		maximum_items                        = effective.max_items,
+		maximum_item_bytes                   = config_max_item_bytes(effective),
+		maximum_history_bytes                = config_max_history_bytes(effective),
+		mime_inactivity_timeout_seconds      = effective.stream_timeout_seconds,
+		mime_retries                         = effective.mime_retries,
+		sensitive_activation_timeout_seconds = effective.sensitive_timeout_seconds,
+		daemon_running                       = running,
+		assume_ownership                     = assume_ownership,
+	}
+	b := strings.builder_make(0, 512, context.temp_allocator)
+	if jerr := json.marshal_to_builder(
+		&b,
+		status_out,
+		opt = {spec = .JSON, pretty = true, use_spaces = true, spaces = 2},
+	); jerr != nil {
+		return errf("failed to encode status JSON: %v", jerr)
+	}
+	strings.write_byte(&b, '\n')
 	_, _ = os.write(os.stdout, b.buf[:])
 	return {}
 }
