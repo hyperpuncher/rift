@@ -9,12 +9,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: laytan/setup-odin@v2
         with:
-          components: clippy, rustfmt
-      - name: Format
-        run: cargo fmt --check
-      - name: Clippy
-        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+          token: ${{ secrets.GITHUB_TOKEN }}
+          release: latest
+      - name: Check
+        run: |
+          odin check src -vet -vet-cast -vet-style -vet-semicolon -vet-tabs
+          odin check src -target:linux_arm64 -vet -vet-cast -vet-style -vet-semicolon -vet-tabs
       - name: Test
-        run: cargo test --all-features --locked
+        run: |
+          mkdir -p build
+          odin test src -out:build/rift-test -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
+      - name: Build release
+        run: odin build src -out:build/rift -o:speed -source-code-locations:filename -no-rpath -extra-linker-flags:"-s"

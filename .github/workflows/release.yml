@@ -11,15 +11,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: laytan/setup-odin@v2
         with:
-          components: clippy, rustfmt
-      - name: Format
-        run: cargo fmt --check
-      - name: Clippy
-        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+          token: ${{ secrets.GITHUB_TOKEN }}
+          release: latest
+      - name: Check
+        run: |
+          odin check src -vet -vet-cast -vet-style -vet-semicolon -vet-tabs
+          odin check src -target:linux_arm64 -vet -vet-cast -vet-style -vet-semicolon -vet-tabs
       - name: Test
-        run: cargo test --all-features --locked
+        run: |
+          mkdir -p build
+          odin test src -out:build/rift-test -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true
 
   build:
     name: Build ${{ matrix.name }}
@@ -36,13 +39,19 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: laytan/setup-odin@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          release: latest
       - name: Build
-        run: cargo build --release --locked
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p build
+          odin build src -out:build/rift -o:speed -source-code-locations:filename -no-rpath -extra-linker-flags:"-s" -define:RIFT_VERSION="$version"
       - name: Package
         run: |
           mkdir -p dist/package
-          cp target/release/rift README.md LICENSE packaging/systemd/rift.service dist/package/
+          cp build/rift README.md LICENSE packaging/systemd/rift.service dist/package/
           tar -czf "dist/rift-${{ matrix.name }}.tar.gz" -C dist/package rift rift.service README.md LICENSE
       - uses: actions/upload-artifact@v7
         with:

@@ -23,8 +23,6 @@ rift requires `wlr-data-control-unstable-v1`. supported compositors include:
 - labwc
 - other wlroots-based compositors
 
-SDL's `application/x-sdl3-source-id` marker is kept in storage but is not published with restored offers. it identifies the original source, not the copied content.
-
 ## replaces
 
 one rift daemon replaces this common clipboard stack:
@@ -97,9 +95,8 @@ history is stored under `$XDG_STATE_HOME/rift`, or `~/.local/state/rift`:
 
 ```text
 rift/
-├── index.json
+├── index.bin
 └── items/<id>/
-    ├── manifest.json
     └── payload-*
 ```
 
