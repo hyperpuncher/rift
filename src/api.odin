@@ -310,7 +310,12 @@ api_parse_response :: proc(
 	resp: Api_Response_Raw,
 	err: Err,
 ) {
-	val, perr := json.parse(transmute([]u8)raw_line, spec = .JSON, allocator = allocator)
+	val, perr := json.parse(
+		transmute([]u8)raw_line,
+		spec = .JSON,
+		parse_integers = true,
+		allocator = allocator,
+	)
 	if perr != .None {
 		return {}, errf("invalid daemon JSON response: %v", perr)
 	}

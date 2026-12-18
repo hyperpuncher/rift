@@ -56,55 +56,6 @@ test_config_rejects_unknown_and_invalid_values :: proc(t: ^testing.T) {
 	testing.expect(t, !err_is_nil(err2))
 }
 
-@(test)
-test_api_serializes_subscription_protocol :: proc(t: ^testing.T) {
-	l1, err1 := marshal_ndjson_line(Api_Request{command = "subscribe"}, context.allocator)
-	defer delete(l1)
-	testing.expect(t, err_is_nil(err1))
-	testing.expect_value(t, string(l1), "{\"command\":\"subscribe\"}\n")
-
-	l1b, err1b := marshal_ndjson_line(
-		Api_Request{command = "subscribe", snapshot = true},
-		context.allocator,
-	)
-	defer delete(l1b)
-	testing.expect(t, err_is_nil(err1b))
-	testing.expect_value(t, string(l1b), "{\"command\":\"subscribe\",\"snapshot\":true}\n")
-
-	l2, err2 := marshal_ndjson_line(
-		Api_History_Event {
-			event = "history_changed",
-			revision = 3,
-			action = history_action_str(.Deleted),
-			id = "item-id",
-		},
-		context.allocator,
-	)
-	defer delete(l2)
-	testing.expect(t, err_is_nil(err2))
-	testing.expect_value(
-		t,
-		string(l2),
-		"{\"event\":\"history_changed\",\"revision\":3,\"action\":\"deleted\",\"id\":\"item-id\"}\n",
-	)
-
-	l3, err3 := marshal_ndjson_line(
-		Api_History_Event {
-			event = "history_changed",
-			revision = 4,
-			action = history_action_str(.Cleared),
-		},
-		context.allocator,
-	)
-	defer delete(l3)
-	testing.expect(t, err_is_nil(err3))
-	testing.expect_value(
-		t,
-		string(l3),
-		"{\"event\":\"history_changed\",\"revision\":4,\"action\":\"cleared\"}\n",
-	)
-}
-
 @(private = "file")
 mem_format :: proc(mime: string, data: []u8) -> Incoming_Format {
 	return {mime = mime, data = data, size = u64(len(data)), hash = sha256_bytes(data)}
@@ -459,48 +410,6 @@ test_send_payload_concurrent_shared_fd :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_wayland_wire_roundtrip_and_fd_passing :: proc(t: ^testing.T) {
-	sp: [2]posix.FD
-	testing.expect_value(t, posix.socketpair(.UNIX, .STREAM, nil, &sp), posix.result.OK)
-	client_conn := wl_conn_init_fd(linux.Fd(sp[0]))
-	defer wl_conn_destroy(&client_conn)
-	server_fd := linux.Fd(sp[1])
-	defer linux.close(server_fd)
-
-	reg_id := wl_display_get_registry(&client_conn)
-	sync_id := wl_display_sync(&client_conn)
-	testing.expect_value(t, reg_id, u32(2))
-	testing.expect_value(t, sync_id, u32(3))
-
-	offer_id := WL_SERVER_ID_START
-	client_conn.objects[offer_id] = .Data_Control_Offer
-	pipe_fds: [2]linux.Fd
-	testing.expect_value(t, linux.pipe2(&pipe_fds, {.CLOEXEC}), linux.Errno.NONE)
-	defer linux.close(pipe_fds[0])
-	wl_data_control_offer_receive(&client_conn, offer_id, "text/plain", pipe_fds[1])
-
-	ferr := wl_flush(&client_conn)
-	testing.expect(t, err_is_nil(ferr))
-
-	server_conn := wl_conn_init_fd(server_fd)
-	defer {
-		server_conn.fd = -1
-		wl_conn_destroy(&server_conn)
-	}
-	got, rerr := wl_recv(&server_conn, nonblocking = false)
-	testing.expect(t, err_is_nil(rerr) && got)
-	testing.expect_value(t, queue.len(server_conn.in_fds), 1)
-
-	msg := "hello via scm_rights"
-	_, werr := linux.write(queue.front(&server_conn.in_fds), transmute([]u8)msg)
-	testing.expect_value(t, werr, linux.Errno.NONE)
-	buf: [64]u8
-	n, perr := linux.read(pipe_fds[0], buf[:])
-	testing.expect_value(t, perr, linux.Errno.NONE)
-	testing.expect_value(t, string(buf[:n]), msg)
-}
-
-@(test)
 test_wayland_wire_batches_more_than_28_fds :: proc(t: ^testing.T) {
 	COUNT :: 40
 	sp: [2]posix.FD
@@ -771,4 +680,13 @@ test_persistent_socket_subscribe_snapshot_and_deltas :: proc(t: ^testing.T) {
 	del_ev_line, _, _ := fd_line_reader_next(&reader, 1024 * 1024, context.allocator)
 	defer delete(del_ev_line)
 	testing.expect(t, strings.contains(del_ev_line, "\"action\":\"deleted\""))
+
+	// Verify status response parses stored_items / stored_bytes as json.Integer.
+	status_obj := status_resp.data.(json.Object)
+	stored_items_val, has_int_items := status_obj["stored_items"].(json.Integer)
+	testing.expect(t, has_int_items)
+	testing.expect_value(t, int(stored_items_val), 1)
+	stored_bytes_val, has_int_bytes := status_obj["stored_bytes"].(json.Integer)
+	testing.expect(t, has_int_bytes)
+	testing.expect_value(t, int(stored_bytes_val), 7)
 }

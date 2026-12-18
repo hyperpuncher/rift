@@ -371,40 +371,23 @@ cmd_status :: proc(store: ^Store, settings: Config, cfg_path: string, sdir: stri
 	stored_items := 0
 	stored_bytes: u64 = 0
 
-	if resp, contacted, derr := daemon_try_request(Api_Request{command = "status"});
-	   contacted && err_is_nil(derr) {
-		defer api_response_destroy(&resp)
-		running = true
-		if obj, is_obj := resp.data.(json.Object); is_obj {
-			if v, ok := obj["stored_items"].(json.Integer); ok {
-				stored_items = int(v)
-			}
-			if v, ok := obj["stored_bytes"].(json.Integer); ok && v >= 0 {
-				stored_bytes = u64(v)
-			}
-			if ao_bool, ok := obj["assume_ownership"].(json.Boolean); ok {
-				assume_ownership = ao_bool
-			}
-			if cfg_val, has_cfg := obj["config"].(json.Object); has_cfg {
-				if v, ok := cfg_val["max_items"].(json.Integer); ok {
-					effective.max_items = int(v)
-				}
-				if v, ok := cfg_val["max_item_mib"].(json.Integer); ok && v >= 0 {
-					effective.max_item_mib = u64(v)
-				}
-				if v, ok := cfg_val["max_history_mib"].(json.Integer); ok && v >= 0 {
-					effective.max_history_mib = u64(v)
-				}
-				if v, ok := cfg_val["stream_timeout_seconds"].(json.Integer); ok && v >= 0 {
-					effective.stream_timeout_seconds = u64(v)
-				}
-				if v, ok := cfg_val["mime_retries"].(json.Integer); ok {
-					effective.mime_retries = int(v)
-				}
-				if v, ok := cfg_val["sensitive_timeout_seconds"].(json.Integer); ok && v >= 0 {
-					effective.sensitive_timeout_seconds = u64(v)
-				}
-			}
+	if raw, _, rerr := api_request(Api_Request{command = "status"}, context.temp_allocator);
+	   err_is_nil(rerr) {
+		resp: Api_Ok_Response(Api_Status_Data)
+		if json.unmarshal(
+			   transmute([]u8)raw,
+			   &resp,
+			   spec = .JSON,
+			   allocator = context.temp_allocator,
+			   flags = {.Skip_Validation},
+		   ) ==
+			   nil &&
+		   resp.ok {
+			running = true
+			stored_items = resp.data.stored_items
+			stored_bytes = resp.data.stored_bytes
+			assume_ownership = resp.data.assume_ownership
+			effective = resp.data.config
 		}
 	}
 
