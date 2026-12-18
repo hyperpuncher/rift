@@ -52,5 +52,5 @@ check-packaging:
 	if command -v shellcheck >/dev/null; then shellcheck scripts/*.sh && shellcheck --shell=bash --exclude=SC2034,SC2154 packaging/aur/rift-clipboard-bin/PKGBUILD.in packaging/aur/rift-clipboard-git/PKGBUILD; fi
 	if command -v systemd-analyze >/dev/null; then systemd-analyze verify packaging/systemd/rift.service 2>/dev/null || true; fi
 
-test-packaging: bundle
+test-packaging:
 	bash scripts/test-packaging.sh

@@ -35,30 +35,4 @@ jobs:
         run: odin build src -out:build/rift -o:speed -source-code-locations:filename -no-rpath -extra-linker-flags:"-s"
 
   aur-check:
-    runs-on: ubuntu-latest
-    container: archlinux:base-devel
-    timeout-minutes: 15
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Install tools
-        run: pacman -Syu --noconfirm --needed clang git just namcap
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: laytan/setup-odin@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          release: dev-2026-12
-      - name: Install Odin for non-root builder
-        run: |
-          root=$(odin root)
-          mv "${root%/}" /opt/odin
-          chmod -R a+rX /opt/odin
-          ln -s /opt/odin/odin /usr/local/bin/odin
-      - name: Test AUR packages
-        run: |
-          useradd --create-home builder
-          chown -R builder:builder "$GITHUB_WORKSPACE"
-          runuser -u builder -- just test-packaging
+    uses: hyperpuncher/actions/.github/workflows/aur-check.yml@v1
