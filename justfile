@@ -1,7 +1,7 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 arch := if arch() == "aarch64" { "arm64" } else { "x64" }
-version := "0.3.0"
+version := "0.4.0"
 
 default:
 	@just --list

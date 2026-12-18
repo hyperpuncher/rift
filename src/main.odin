@@ -8,7 +8,7 @@ import "core:path/filepath"
 import "core:strings"
 import "core:sys/linux"
 
-RIFT_VERSION :: #config(RIFT_VERSION, "0.3.0")
+RIFT_VERSION :: #config(RIFT_VERSION, "0.4.0")
 
 main :: proc() {
 	// Replace Odin's default 4 MiB temp ring buffer with a compact 64 KiB arena before any work,
